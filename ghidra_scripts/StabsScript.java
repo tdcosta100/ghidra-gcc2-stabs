@@ -25,11 +25,11 @@ import org.apache.commons.io.FilenameUtils;
 import org.apache.commons.lang3.tuple.Pair;
 
 import ghidra.app.cmd.data.CreateDataCmd;
+import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.cmd.function.AddMemoryVarCmd;
-import ghidra.app.cmd.function.AddRegisterParameterCommand;
 import ghidra.app.cmd.function.AddRegisterVarCmd;
-import ghidra.app.cmd.function.AddStackParameterCommand;
 import ghidra.app.cmd.function.AddStackVarCmd;
+import ghidra.app.cmd.function.CreateFunctionCmd;
 import ghidra.app.cmd.function.SetFunctionNameCmd;
 import ghidra.app.cmd.function.SetReturnDataTypeCmd;
 import ghidra.app.cmd.label.DemanglerCmd;
@@ -50,6 +50,7 @@ import ghidra.program.model.mem.*;
 import ghidra.program.model.lang.*;
 import ghidra.util.InvalidNameException;
 import ghidra.util.exception.DuplicateNameException;
+import ghidra.util.exception.InvalidInputException;
 
 import stabs.StabsLexer;
 import stabs.StabsParser;
@@ -523,13 +524,13 @@ public class StabsScript extends GhidraScript {
 
     private int enumCounter;
     private int funcCounter;
+    private List<Variable> funcParameters = new ArrayList<>();
     private int structCounter;
     private int unionCounter;
     private String sourceDirectory;
     private String sourceFilename;
     private String unitFilename;
     private Address funcAddress;
-    private int funcOrdinal;
     private List<Command<Program>> commands;
     private List<String> fileList;
     private Stack<Integer> fileIndex;
@@ -537,6 +538,7 @@ public class StabsScript extends GhidraScript {
     private List<Symbol> symbolList;
     private Map<Type, DataType> dataTypeDict;
     private Map<String, Address> globalSymbolAddresses;
+    private List<String> fileTypeKeyList;
 
     public StabsScript() {
         commands = new ArrayList<>();
@@ -546,6 +548,7 @@ public class StabsScript extends GhidraScript {
         symbolList = new ArrayList<>();
         dataTypeDict = new HashMap<>();
         globalSymbolAddresses = new HashMap<>();
+        fileTypeKeyList = new ArrayList<>();
     }
 
     private void clearStabs() {
@@ -555,11 +558,11 @@ public class StabsScript extends GhidraScript {
         unionCounter = 0;
         unitFilename = null;
         funcAddress = null;
-        funcOrdinal = 0;
         commands.clear();
         fileList.clear();
         fileIndex.clear();
         symbolList.clear();
+        fileTypeKeyList.clear();
     }
 
     public String makeEnumName() {
@@ -998,17 +1001,50 @@ public class StabsScript extends GhidraScript {
             if (memberType instanceof StructUnionClassMemberFieldType) {
                 StructUnionClassMemberFieldType fieldType = (StructUnionClassMemberFieldType)memberType;
 
-                structureDataType.insertAtOffset(fieldType.offset, getDataType(fieldType.type), fieldType.size, fieldType.name, null);
+                DataType fieldDataType = getDataType(fieldType.type);
+                int bitOffset = fieldType.offset;
+                int bitSize = fieldType.size;
+                int byteOffset = bitOffset / 8;
+                int byteSize = bitSize / 8;
+
+                boolean isBitField =
+                    bitSize > 0
+                    && BitFieldDataType.isValidBaseDataType(fieldDataType)
+                    && (
+                        (bitOffset % 8 != 0)
+                        || (bitSize % 8 != 0)
+                        || (fieldDataType.getLength() > 0 && bitSize < fieldDataType.getLength() * 8)
+                    );
+
+                if (isBitField) {
+                    int inByteBitOffset = bitOffset % 8;
+                    int byteWidth = (inByteBitOffset + bitSize + 7) / 8;
+                    try {
+                        structureDataType.insertBitFieldAt(
+                            byteOffset,
+                            byteWidth,
+                            inByteBitOffset,
+                            fieldDataType,
+                            bitSize,
+                            fieldType.name,
+                            null
+                        );
+                    } catch (InvalidDataTypeException e) {
+                        throw new RuntimeException(e);
+                    }
+                } else {
+                    structureDataType.insertAtOffset(byteOffset, fieldDataType, byteSize, fieldType.name, null);
+                }
 
                 if (architecture.equals("x86")) {
                     DataTypeComponent dataTypeComponent = structureDataType.getComponent(structureDataType.getNumComponents() - 1);
                     
-                    if (dataTypeComponent.getOffset() != fieldType.offset) {
-                        throw new RuntimeException(String.format("Struct %s member %s offset mismatch: expected %d, actual %d", structureDataType.getName(), dataTypeComponent.getFieldName(), fieldType.offset, dataTypeComponent.getOffset()));
+                    if (dataTypeComponent.getOffset() != byteOffset) {
+                        throw new RuntimeException(String.format("Struct %s member %s offset mismatch: expected %d, actual %d", structureDataType.getName(), dataTypeComponent.getFieldName(), byteOffset, dataTypeComponent.getOffset()));
                     }
         
-                    if (dataTypeComponent.getLength() != fieldType.size) {
-                        throw new RuntimeException(String.format("Struct %s member %s size mismatch: expected %d, actual %d", structureDataType.getName(), dataTypeComponent.getFieldName(), fieldType.size, dataTypeComponent.getLength()));
+                    if (!isBitField && dataTypeComponent.getLength() != byteSize) {
+                        throw new RuntimeException(String.format("Struct %s member %s size mismatch: expected %d, actual %d", structureDataType.getName(), dataTypeComponent.getFieldName(), byteSize, dataTypeComponent.getLength()));
                     }
                 }
             } else if (memberType instanceof ClassMemberVirtualTableType) {
@@ -1065,12 +1101,12 @@ public class StabsScript extends GhidraScript {
             if (architecture.equals("x86")) {
                 DataTypeComponent dataTypeComponent = unionDataType.getComponent(unionDataType.getNumComponents() - 1);
                 
-                if (dataTypeComponent.getOffset() != fieldType.offset) {
-                    throw new RuntimeException(String.format("Union %s member %s offset mismatch: expected %d, actual %d", unionDataType.getName(), dataTypeComponent.getFieldName(), fieldType.offset, dataTypeComponent.getOffset()));
+                if (dataTypeComponent.getOffset() != fieldType.offset / 8) {
+                    throw new RuntimeException(String.format("Union %s member %s offset mismatch: expected %d, actual %d", unionDataType.getName(), dataTypeComponent.getFieldName(), fieldType.offset / 8, dataTypeComponent.getOffset()));
                 }
     
-                if (dataTypeComponent.getLength() != fieldType.size) {
-                    throw new RuntimeException(String.format("Union %s member %s size mismatch: expected %d, actual %d", unionDataType.getName(), dataTypeComponent.getFieldName(), fieldType.size, dataTypeComponent.getLength()));
+                if (dataTypeComponent.getLength() != fieldType.size / 8) {
+                    throw new RuntimeException(String.format("Union %s member %s size mismatch: expected %d, actual %d", unionDataType.getName(), dataTypeComponent.getFieldName(), fieldType.size / 8, dataTypeComponent.getLength()));
                 }
             }
         }
@@ -1119,7 +1155,24 @@ public class StabsScript extends GhidraScript {
 
     public void createFunction(Symbol symbol) {
         funcAddress = symbol.address;
-        funcOrdinal = 0;
+
+        FunctionManager functionManager = currentProgram.getFunctionManager();
+
+        Function function = functionManager.getFunctionAt(funcAddress);
+
+        if (function == null) {
+            if (currentProgram.getListing().getInstructionAt(funcAddress) == null) {
+                new DisassembleCommand(funcAddress, null, true).applyTo(currentProgram, monitor);
+            }
+
+            new CreateFunctionCmd(symbol.name, funcAddress, null, SourceType.IMPORTED).applyTo(currentProgram, monitor);
+        }
+
+        function = functionManager.getFunctionAt(funcAddress);
+
+        if (function == null) {
+            throw new RuntimeException(String.format("No function could be created at %s", funcAddress));
+        }
 
         Command<Program> command = new SetFunctionNameCmd(funcAddress, symbol.name, SourceType.IMPORTED);
         command.applyTo(currentProgram);
@@ -1145,14 +1198,54 @@ public class StabsScript extends GhidraScript {
                 println(String.format("Command failed: %s", demanglerCmd.getStatusMsg()));
             }
         }
+
+        funcParameters.clear();
+        
+        try {
+            function.replaceParameters(
+                funcParameters,
+                Function.FunctionUpdateType.DYNAMIC_STORAGE_FORMAL_PARAMS,
+                true,
+                SourceType.IMPORTED
+            );
+        } catch (DuplicateNameException | InvalidInputException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
+    private void createParameter(Symbol symbol) {
+        FunctionManager functionManager = currentProgram.getFunctionManager();
+        Function function = functionManager.getFunctionAt(funcAddress);
+
+        try {
+            Parameter parameter = new ParameterImpl(symbol.name, getDataType(symbol.type), currentProgram);
+            funcParameters.add(parameter);
+
+            function.replaceParameters(
+                funcParameters,
+                Function.FunctionUpdateType.DYNAMIC_STORAGE_ALL_PARAMS,
+                true,
+                SourceType.IMPORTED
+            );
+        } catch (DuplicateNameException | InvalidInputException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private void createStackParameter(Symbol symbol) {
         FunctionManager functionManager = currentProgram.getFunctionManager();
         Function function = functionManager.getFunctionAt(funcAddress);
 
-        Command<Program> command = new AddStackParameterCommand(function, symbol.value, symbol.name, getDataType(symbol.type), funcOrdinal++, SourceType.IMPORTED);
-        command.applyTo(currentProgram);
+        try {
+            Parameter parameter = new ParameterImpl(symbol.name, getDataType(symbol.type), (int) symbol.value, currentProgram, SourceType.IMPORTED);
+
+            List<Variable> parameters = new ArrayList<>(Arrays.asList(function.getParameters()));
+            parameters.add(parameter);
+
+            function.replaceParameters(parameters, Function.FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.IMPORTED);
+        } catch (DuplicateNameException | InvalidInputException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     private void createStackVariable(Symbol symbol) {
@@ -1175,8 +1268,16 @@ public class StabsScript extends GhidraScript {
         FunctionManager functionManager = currentProgram.getFunctionManager();
         Function function = functionManager.getFunctionAt(funcAddress);
 
-        Command<Program> command = new AddRegisterParameterCommand(function, getRegister(symbol.value), symbol.name, getDataType(symbol.type), funcOrdinal++, SourceType.IMPORTED);
-        command.applyTo(currentProgram);
+        try {
+            Parameter parameter = new ParameterImpl(symbol.name, getDataType(symbol.type), getRegister(symbol.value), currentProgram, SourceType.IMPORTED);
+
+            List<Variable> parameters = new ArrayList<>(Arrays.asList(function.getParameters()));
+            parameters.add(parameter);
+
+            function.replaceParameters(parameters, Function.FunctionUpdateType.CUSTOM_STORAGE, true, SourceType.IMPORTED);
+        } catch (DuplicateNameException | InvalidInputException e) {
+            throw new RuntimeException(e);
+        }
     }
 
     public void createRegisterVariable(Symbol symbol) {
@@ -1235,16 +1336,16 @@ public class StabsScript extends GhidraScript {
 
     public Pair<String, Integer> getId(Pair<Integer, Integer> internalId) {
         if (internalId.getLeft() == -1) {
-            return Pair.of(fileList.get(fileIndex.peek()), internalId.getRight());
+            return Pair.of(fileTypeKeyList.get(fileIndex.peek()), internalId.getRight());
         }
 
-        return Pair.of(fileList.get(internalId.getLeft()), internalId.getRight());
+        return Pair.of(fileTypeKeyList.get(internalId.getLeft()), internalId.getRight());
     }
 
     public Pair<Integer, Integer> getInternalId(Pair<String, Integer> id) {
         if (id != null) {
-            for (int i = 0; i < fileList.size(); i++) {
-                if (fileList.get(i).equals(id.getLeft())) {
+            for (int i = 0; i < fileTypeKeyList.size(); i++) {
+                if (fileTypeKeyList.get(i).equals(id.getLeft())) {
                     return Pair.of(i, id.getRight());
                 }
             }
@@ -1273,7 +1374,10 @@ public class StabsScript extends GhidraScript {
         symbol.category = getCurrentPath();
 
         symbolList.add(symbol);
-        putType(symbol);
+
+        if (symbol.id != null) {
+            putType(symbol);
+        }
     }
 
     private void importStabs() {
@@ -1286,7 +1390,7 @@ public class StabsScript extends GhidraScript {
                 String file = fileList.get(i);
                 println(String.format("Types for file %d => %s:", i, file));
 
-                List<Map<Integer, Type>> fileTypes = typeDict.getOrDefault(file, null);
+                List<Map<Integer, Type>> fileTypes = typeDict.getOrDefault(fileTypeKeyList.get(i), null);
 
                 if (fileTypes == null) {
                     continue;
@@ -1343,13 +1447,13 @@ public class StabsScript extends GhidraScript {
 						createFunction(symbol);
 						break;
 					case RegisterParameter:
-						createRegisterParameter(symbol);
+						createParameter(symbol);
 						break;
 					case FunctionPrototype:
 						break;
 					case ReferenceParameter:
 					case StackParameter:
-						createStackParameter(symbol);
+						createParameter(symbol);
 						break;
 					case RegisterVariable:
 						createRegisterVariable(symbol);
@@ -1362,10 +1466,10 @@ public class StabsScript extends GhidraScript {
 						break;
 					case GlobalVariable:
 						createGlobalVariable(symbol);
+                        break;
 					case StaticFileVariable:
-						createStaticVariable(symbol);
 					case HeapVariable:
-						createMemoryVariable(symbol);
+						createStaticVariable(symbol);
 						break;
 					default:
 						break;
@@ -1481,7 +1585,7 @@ public class StabsScript extends GhidraScript {
             }
             String str = "";
 
-            if (strx != 0) {
+            if (strx != 0 || type == StabSymbolTypes.N_SO) {
                 str = reader.readAsciiString(stabStrOffset + unitOffset + strx);
             }
             stabAddress = (hasRelocs ? addressMap.get(stab) : toAddr(value));
@@ -1492,6 +1596,7 @@ public class StabsScript extends GhidraScript {
             }
 
             int newIndex;
+            String typeKey;
 
             switch (type) {
                 case StabSymbolTypes.N_UNDF:
@@ -1540,6 +1645,7 @@ public class StabsScript extends GhidraScript {
                             fileIndex.push(fileList.size());
 
                             fileList.add(sourceFilename);
+                            fileTypeKeyList.add(sourceFilename);
                             typeDict.putIfAbsent(sourceFilename, new ArrayList<>());
                             typeDict.get(sourceFilename).add(new HashMap<>());
 
@@ -1562,9 +1668,11 @@ public class StabsScript extends GhidraScript {
 
                     fileIndex.push(fileList.size());
 
+                    typeKey = String.format("%s#%d", str, value);
                     fileList.add(str);
-                    typeDict.putIfAbsent(str, new ArrayList<>());
-                    typeDict.get(str).add(new HashMap<>());
+                    fileTypeKeyList.add(typeKey);
+                    typeDict.putIfAbsent(typeKey, new ArrayList<>());
+                    typeDict.get(typeKey).add(new HashMap<>());
 
                     if (DEBUG) {
                         println(String.format("index = %d, unitFilename = %s, str = %s, sourceDirectory = %s, fileIndex = %s, fileList = %s", fileIndex.peek(), unitFilename, str, sourceDirectory, fileIndex, fileList));
@@ -1593,12 +1701,14 @@ public class StabsScript extends GhidraScript {
                     } else {
                         fileIndex.push(fileList.size());
                         fileList.add(sourceFilename);
+                        fileTypeKeyList.add(sourceFilename);
                     }
 
-                    typeDict.putIfAbsent(str, new ArrayList<>());
-                    
-                    if (typeDict.get(str).isEmpty()) {
-                        typeDict.get(str).add(new HashMap<>());
+                    String solKey = fileTypeKeyList.get(fileIndex.peek());
+                    typeDict.putIfAbsent(solKey, new ArrayList<>());
+
+                    if (typeDict.get(solKey).isEmpty()) {
+                        typeDict.get(solKey).add(new HashMap<>());
                     }
 
                     if (DEBUG) {
@@ -1628,11 +1738,14 @@ public class StabsScript extends GhidraScript {
                         unitFilename = FilenameUtils.getName(str);
                     }
 
-                    if (!typeDict.containsKey(str)) {
+                    typeKey = String.format("%s#%d", str, value);
+
+                    if (!typeDict.containsKey(typeKey)) {
                         throw new RuntimeException(String.format("N_EXCL not found: file %s, value %d", str, value));
                     }
 
                     fileList.add(str);
+                    fileTypeKeyList.add(typeKey);
 
                     if (DEBUG) {
                         println(String.format("index = %d, unitFilename = %s, str = %s, sourceDirectory = %s, fileIndex = %s, fileList = %s", fileList.size(), unitFilename, str, sourceDirectory, fileIndex, fileList));

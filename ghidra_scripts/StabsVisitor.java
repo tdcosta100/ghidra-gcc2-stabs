@@ -373,8 +373,8 @@ public class StabsVisitor extends StabsParserBaseVisitor<Object> {
         }
 
         structUnionClassMemberFieldType.type = (StabsScript.Type) visitType(ctx.type());
-        structUnionClassMemberFieldType.offset = Integer.parseInt(ctx.number(0).getText()) / 8;
-        structUnionClassMemberFieldType.size = Integer.parseInt(ctx.number(1).getText()) / 8;
+        structUnionClassMemberFieldType.offset = Integer.parseInt(ctx.number(0).getText());
+        structUnionClassMemberFieldType.size = Integer.parseInt(ctx.number(1).getText());
 
         return structUnionClassMemberFieldType;
     }
